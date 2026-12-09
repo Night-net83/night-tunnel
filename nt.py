@@ -34,7 +34,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlparse
 
 NAME = "night-tunnel"
-VERSION = "1.8.4"
+VERSION = "1.8.5"
 BASE = os.environ.get("NT_BASE", "/etc/night-tunnel")
 STATE = BASE + "/state.json"
 GOST_CFG = BASE + "/gost.json"
@@ -93,6 +93,8 @@ BOOT = BASE + "/boot.json"           # panel-only config (panel started before a
 TGBASE = BASE + "-tg"                # Telegram proxy lives apart from the tunnel config (survives a tunnel reset)
 TG_STATE = TGBASE + "/tg.json"
 TG_CFG = TGBASE + "/mtg.toml"
+MTG_BIN = "/usr/local/bin/mtg"
+TG_DCS = ["149.154.167.51", "149.154.175.53", "149.154.167.91", "91.108.56.130"]   # Telegram data centres (IPv4)
 TG_PYCFG = TGBASE + "/config.py"      # config of the sponsor-capable engine, used only while a sponsor tag is set
 MTP_PATH = "/opt/night-tunnel/mtprotoproxy.py"
 
@@ -2178,6 +2180,7 @@ FA_TEXT = {
 }
 
 FA_TEXT.update({
+    "Diagnose": "عیب‌یابی", "Diagnosis": "گزارش عیب‌یابی",
     "Tunnels": "تانل‌ها", "New tunnel": "تانل جدید", "Priority & mode": "اولویت و حالت", "Destination": "مقصد",
     "Protocol": "پروتکل", "Settings": "تنظیمات", "Ports & create": "پورت‌ها و ساخت", "Destination server": "سرور مقصد",
     "Next: check the protocols": "بعدی: بررسی پروتکل‌ها", "Check again": "بررسی دوباره", "Back": "قبلی", "Next": "بعدی",
@@ -2712,6 +2715,7 @@ def render_tg_local(st):
                 + form({"a": "tgrestart"}, "<button class='btn g'>Restart</button>")
                 + form({"a": "tgrotate"}, "<button class='btn g'>New secret</button>",
                        confirm="Old links will stop working. Continue?")
+                + form({"a": "tgdoctor"}, "<button class='btn g'>Diagnose</button>")
                 + "<button type=button class='btn g' data-gologs=tg>View logs</button>"
                 + form({"a": "tgremove"}, "<button class='btn d'>Remove proxy</button>",
                        confirm="Remove the Telegram proxy?") + "</div>")
@@ -2721,6 +2725,7 @@ def render_tg_local(st):
                     + "<button class=btn>Apply</button>", cls="row")
         return (card("Telegram proxy (MTProto, fake-TLS)", body,
                      "Runs on this server, independent of the tunnels. Share the link with people who need it.")
+                + (card("Diagnosis", f"<pre class=log>{esc(t['doctor'])}</pre>") if t.get("doctor") else "")
                 + render_tg_sponsor(t)
                 + card("Change port or cover domain", edit, "The secret is regenerated, so share the new link afterwards."))
     ip = st["panel"].get("host", "")
@@ -2768,11 +2773,14 @@ def render_tg_remote_card(st, d, s):
                  + _cp("tgs" + pid, sh_l["https"]) + "</div>")
     body += ("<div class=row style='margin-top:16px'>" + refresh
              + form(dict(h, a="rtgrestart"), "<button class='btn g s'>Restart</button>", cls="inl")
+             + form(dict(h, a="rtgdoctor"), "<button class='btn g s'>Diagnose</button>", cls="inl")
              + form(dict(h, a="rtgrotate"), "<button class='btn g s'>New secret</button>",
                     confirm="Old links will stop working. Continue?", cls="inl")
              + form(dict(h, a="rtgremove"), "<button class='btn d s'>Remove proxy</button>",
                     confirm="Remove the Telegram proxy from that server?", cls="inl") + "</div>")
     out = card("Telegram proxy", body, "Running on the foreign server. Share the link with the people who need it.")
+    if tg.get("doctor"):
+        out += card("Diagnosis", f"<pre class=log>{esc(tg['doctor'])}</pre>")
     if st.get("role") == "iran" and d.get("active") == sid:
         if s.get("tg_share"):
             sbody = form(dict(h, a="rtgunshare"), "<button class='btn g'>Stop sharing through Iran</button>")
@@ -4076,7 +4084,7 @@ class Handler(BaseHTTPRequestHandler):
             if st["role"] != "iran":
                 return ERR + "Tunnels are created and managed from the Iran (entry) panel."
             return nw_act(f) if a.startswith("nw") else tn_act(f)
-        if a in ("tgcreate", "tgedit", "tgrestart", "tgrotate", "tgremove", "tgtag", "wizclear", "chpw", "bbr",
+        if a in ("tgcreate", "tgedit", "tgrestart", "tgrotate", "tgremove", "tgtag", "tgdoctor", "wizclear", "chpw", "bbr",
                  "checkver", "update_script", "update_gost", "push_servers"):
             return sys_act(st, a, f)
         if a == "save":
@@ -4193,10 +4201,22 @@ def tg_links(t):
     return {"https": "https://t.me/proxy?" + q, "tg": "tg://proxy?" + q}
 
 
+def tg_mtg_ok(path):
+    """True when `path` is a runnable mtg v2 (the config format we write is v2 only)."""
+    if not path or not os.path.exists(path):
+        return False
+    r = sh(f"{shlex.quote(path)} --version")
+    return r.returncode == 0 and bool(re.search(r"\b2\.\d+", (r.stdout or "") + (r.stderr or "")))
+
+
 def tg_install_engine():
-    """Install the mtg binary (GitHub release, or MTG_URL=<tar.gz link> for blocked servers)."""
-    if shutil.which("mtg"):
-        return ""
+    """Make sure MTG_BIN is a working mtg v2 (GitHub release, or MTG_URL=<tar.gz link> for blocked servers)."""
+    for p in (MTG_BIN, shutil.which("mtg")):
+        if tg_mtg_ok(p):
+            if p != MTG_BIN:                      # found elsewhere (e.g. /usr/bin/mtg): the service uses MTG_BIN
+                shutil.copy(p, MTG_BIN)
+                os.chmod(MTG_BIN, 0o755)
+            return ""
     arch = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64", "armv7l": "arm"}.get(os.uname().machine)
     if not arch:
         return "Unsupported architecture."
@@ -4217,14 +4237,51 @@ def tg_install_engine():
             if not m:
                 return "mtg binary not found inside the archive."
             data = tf.extractfile(m).read()
-        with open("/usr/local/bin/mtg", "wb") as f:
+        with open(MTG_BIN + ".new", "wb") as f:
             f.write(data)
-        os.chmod("/usr/local/bin/mtg", 0o755)
-        return "" if sh("/usr/local/bin/mtg --version").returncode == 0 else "The mtg binary does not run here."
+        os.chmod(MTG_BIN + ".new", 0o755)
+        os.replace(MTG_BIN + ".new", MTG_BIN)
+        return "" if tg_mtg_ok(MTG_BIN) else "The mtg binary does not run here."
     except Exception as e:
         return f"mtg install failed: {e}"
     finally:
         shutil.rmtree(d, ignore_errors=True)
+
+
+def tg_dc_check(timeout=4):
+    """Telegram data centres this server can open. A proxy is useless on a server where none answers."""
+    def one(ip):
+        try:
+            socket.create_connection((ip, 443), timeout=timeout).close()
+            return ip
+        except OSError:
+            return None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(TG_DCS)) as ex:
+        return [r for r in ex.map(one, TG_DCS) if r]
+
+
+def tg_listening(port):
+    try:
+        socket.create_connection(("127.0.0.1", int(port)), timeout=1).close()
+        return True
+    except OSError:
+        return False
+
+
+def tg_log_tail(n=12):
+    return sh(f"journalctl -u night-tunnel-tg -n {n} --no-pager -o cat").stdout.strip()
+
+
+def tg_open_port(port):
+    """ufw when it is active, otherwise a plain iptables rule (many VPS images ship a default-REJECT INPUT chain)."""
+    _fw_apply(f"{port}/tcp", True)
+    if not sh("ufw status").stdout.startswith("Status: active") and shutil.which("iptables"):
+        sh(f"iptables -C INPUT -p tcp --dport {int(port)} -j ACCEPT || iptables -I INPUT -p tcp --dport {int(port)} -j ACCEPT")
+
+
+def tg_close_port(port):
+    _fw_apply(f"{port}/tcp", False)
+    sh(f"iptables -D INPUT -p tcp --dport {int(port)} -j ACCEPT")
 
 
 def tg_user_secret(t):
@@ -4256,10 +4313,11 @@ def tg_install_mtp():
     return ""
 
 
-def tg_write_cfg(t):
+def tg_write_cfg(t, prefer_v4=True):
     os.makedirs(TGBASE, exist_ok=True)
     with open(TG_CFG, "w") as f:
-        f.write(f'secret = "{t["secret"]}"\nbind-to = "0.0.0.0:{t["port"]}"\n')
+        f.write(f'secret = "{t["secret"]}"\nbind-to = "0.0.0.0:{t["port"]}"\n'
+                + ('prefer-ip = "prefer-ipv4"\n' if prefer_v4 else ""))
     os.chmod(TG_CFG, 0o600)
     if t.get("tag"):
         with open(TG_PYCFG, "w") as f:
@@ -4275,13 +4333,19 @@ def tg_write_cfg(t):
 
 
 def tg_up(t):
-    tg_write_cfg(t)
-    write_units()
-    sh("systemctl daemon-reload")
-    sh("systemctl enable night-tunnel-tg")
-    sh("systemctl restart night-tunnel-tg")
-    time.sleep(1.5)
-    return sh("systemctl is-active night-tunnel-tg").stdout.strip() == "active"
+    for prefer in (True, False):
+        tg_write_cfg(t, prefer)
+        write_units()
+        sh("systemctl daemon-reload")
+        sh("systemctl enable night-tunnel-tg")
+        sh("systemctl restart night-tunnel-tg")
+        for _ in range(16):
+            time.sleep(0.5)
+            if sh("systemctl is-active night-tunnel-tg").stdout.strip() == "active" and tg_listening(t["port"]):
+                return True
+        if t.get("tag"):
+            break
+    return False
 
 
 def op_tg_create(ip, port="", host="", reuse_port=False):
@@ -4290,6 +4354,9 @@ def op_tg_create(ip, port="", host="", reuse_port=False):
     host = host or "www.microsoft.com"
     if not valid_host(host):
         return ERR + "Invalid cover domain."
+    if not os.environ.get("NT_TG_SKIP_CHECK") and not tg_dc_check():
+        return ERR + ("This server cannot reach Telegram (no Telegram data centre answered on port 443), so a proxy built here "
+                      "could never work. Create it on the foreign server (Servers tab), which can open Telegram.")
     old = tg_load()
     if port:
         if not port.isdigit() or not 1 <= int(port) <= 65535:
@@ -4308,14 +4375,14 @@ def op_tg_create(ip, port="", host="", reuse_port=False):
                 sh("systemctl start night-tunnel-tg")
             return ERR + f"Port {port} is already in use."
     if old and old["port"] != port:
-        _fw_apply(f"{old['port']}/tcp", False)
+        tg_close_port(old["port"])
     err = tg_install_engine()
     if err:
         return ERR + err
     t = {"ip": ip, "port": port, "host": host, "secret": tg_secret(host), "tag": "", "channel": ""}
-    _fw_apply(f"{port}/tcp", True)
+    tg_open_port(port)
     if not tg_up(t):
-        return ERR + "The proxy did not start. See: journalctl -u night-tunnel-tg -n 30"
+        return ERR + "The proxy did not start. " + (tg_log_tail() or "See: journalctl -u night-tunnel-tg -n 30")
     return "Telegram proxy is running on port %d. Link: %s" % (port, tg_links(t)["https"])
 
 
@@ -4351,6 +4418,32 @@ def op_tg_tag(tag):
     return "Sponsor tag saved; the proxy now shows your sponsor channel." if tag else "Sponsor tag removed."
 
 
+def op_tg_doctor():
+    """One report that says why the proxy does not work: Telegram reachable? service up? port open? mtg's own checks."""
+    t = tg_load()
+    if not t:
+        return ERR + "Create the Telegram proxy first."
+    dcs = tg_dc_check()
+    act = sh("systemctl is-active night-tunnel-tg").stdout.strip()
+    lis = tg_listening(t["port"])
+    lines = [f"Telegram data centres reachable from this server: {len(dcs)} of {len(TG_DCS)}"
+             + ("" if dcs else "   <-- this server cannot open Telegram; the proxy must run on a server that can"),
+             f"Service: {act}", f"Listening on port {t['port']}: " + ("yes" if lis else "NO")]
+    if not t.get("tag") and tg_mtg_ok(MTG_BIN):
+        r = sh(f"timeout 45 {MTG_BIN} doctor {shlex.quote(TG_CFG)}")
+        out = re.sub(r"\x1b\[[0-9;]*m", "", (r.stdout or "") + (r.stderr or "")).strip()
+        lines += ["", "--- mtg doctor ---", out[-1800:] or "(no output)"]
+    if act != "active":
+        lines += ["", "--- last log lines ---", tg_log_tail() or "(empty)"]
+    t["doctor"] = "\n".join(lines)
+    with open(TG_STATE, "w") as f:
+        json.dump(t, f)
+    os.chmod(TG_STATE, 0o600)
+    good = bool(dcs) and act == "active" and lis and "\u274c" not in t["doctor"]
+    return "All checks passed. If clients still cannot connect, the problem is on their side (ISP filtering of this IP/port)." if good \
+        else ERR + "Problems found: see the report."
+
+
 def tg_act(a, f):
     """Telegram-proxy panel actions (work with or without a tunnel). Returns a message, or None if not ours."""
     if a == "tgcreate":
@@ -4365,6 +4458,8 @@ def tg_act(a, f):
         return "Restarted."
     if a == "tgrotate":
         return op_tg_rotate()
+    if a == "tgdoctor":
+        return op_tg_doctor()
     if a == "tgremove":
         return op_tg_remove()
     if a == "tgtag":
@@ -4394,13 +4489,13 @@ def op_tg_remove(purge=False):
     t = tg_load()
     sh("systemctl disable --now night-tunnel-tg")
     if t:
-        _fw_apply(f"{t['port']}/tcp", False)
+        tg_close_port(t["port"])
     p = "/etc/systemd/system/night-tunnel-tg.service"
     os.path.exists(p) and os.remove(p)
     sh("systemctl daemon-reload")
     shutil.rmtree(TGBASE, ignore_errors=True)
     if purge:
-        for b in ("/usr/local/bin/mtg", MTP_PATH):
+        for b in (MTG_BIN, MTP_PATH):
             os.path.exists(b) and os.remove(b)
     return "Telegram proxy removed."
 
@@ -4418,7 +4513,7 @@ def tg_status():
     return t
 
 
-TG_AGENT_CMDS = ("tgstatus", "tgcreate", "tgedit", "tgrotate", "tgrestart", "tgremove", "tgtag")
+TG_AGENT_CMDS = ("tgstatus", "tgcreate", "tgedit", "tgrotate", "tgrestart", "tgremove", "tgtag", "tgdoctor")
 
 
 def tg_channel_clean(v):
@@ -4446,6 +4541,8 @@ def tg_agent(st, cmd, a):
         return op_tg_create(t["ip"], str(a.get("port") or t["port"]), str(a.get("host") or t["host"]))
     if cmd == "tgrotate":
         return op_tg_rotate()
+    if cmd == "tgdoctor":
+        return op_tg_doctor().lstrip(ERR)       # never an error: the report itself travels back with the status
     if cmd == "tgrestart":
         sh("systemctl restart night-tunnel-tg")
         return "Restarted."
@@ -4476,7 +4573,7 @@ def rtg_act(st, a, f):
     if not s.get("agent"):
         return ERR + "This server was added with a pasted token, so it cannot be controlled from here. Re-add it with the join command."
     cmd = {"rtgcreate": "tgcreate", "rtgedit": "tgedit", "rtgrotate": "tgrotate", "rtgrestart": "tgrestart",
-           "rtgremove": "tgremove", "rtgtag": "tgtag", "rtgrefresh": "tgstatus"}.get(a)
+           "rtgremove": "tgremove", "rtgtag": "tgtag", "rtgrefresh": "tgstatus", "rtgdoctor": "tgdoctor"}.get(a)
     if not cmd:
         return ERR + "Unknown action."
     arg = {k: f.get(k, "").strip() for k in ("port", "host", "tag", "channel") if k in f}
@@ -4629,14 +4726,17 @@ def tg_unit_text():
     """The Telegram proxy service: mtg normally, the sponsor-capable engine while a sponsor tag is set."""
     sponsor = bool((tg_load() or {}).get("tag"))
     exe, cond = ((f"/usr/bin/python3 {MTP_PATH} {TG_PYCFG}", TG_PYCFG) if sponsor
-                 else (f"/usr/local/bin/mtg run {TG_CFG}", TG_CFG))
+                 else (f"{MTG_BIN} run {TG_CFG}", TG_CFG))
+    port = int((tg_load() or {}).get("port") or 0)
+    pre = (f"ExecStartPre=-/bin/sh -c 'iptables -C INPUT -p tcp --dport {port} -j ACCEPT 2>/dev/null || "
+           f"iptables -I INPUT -p tcp --dport {port} -j ACCEPT'\n") if port else ""
     return f"""[Unit]
 Description=night-tunnel Telegram proxy
 After=network-online.target
 Wants=network-online.target
 ConditionPathExists={cond}
 [Service]
-ExecStart={exe}
+{pre}ExecStart={exe}
 Restart=always
 RestartSec=3
 LimitNOFILE=1048576
